@@ -1,0 +1,970 @@
+diff --git a/app/cli/CMakeLists.txt b/app/cli/CMakeLists.txt
+index c261a3e..8ffcb64 100644
+--- a/app/cli/CMakeLists.txt
++++ b/app/cli/CMakeLists.txt
+@@ -14,6 +14,7 @@
+ # You should have received a copy of the GNU General Public License
+ # along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ 
++add_subdirectory(cliexport)
+ add_subdirectory(cliprogress)
+ add_subdirectory(clitask)
+ 
+diff --git a/app/cli/cliexport/CMakeLists.txt b/app/cli/cliexport/CMakeLists.txt
+new file mode 100644
+index 0000000..e1bf214
+--- /dev/null
++++ b/app/cli/cliexport/CMakeLists.txt
+@@ -0,0 +1,22 @@
++# Olive - Non-Linear Video Editor
++# Copyright (C) 2022 Olive Team
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++set(OLIVE_SOURCES
++  ${OLIVE_SOURCES}
++  cli/cliexport/cliexport.h
++  cli/cliexport/cliexport.cpp
++  PARENT_SCOPE
++)
+diff --git a/app/cli/cliexport/cliexport.cpp b/app/cli/cliexport/cliexport.cpp
+new file mode 100644
+index 0000000..914de2c
+--- /dev/null
++++ b/app/cli/cliexport/cliexport.cpp
+@@ -0,0 +1,472 @@
++/***
++
++  Olive - Non-Linear Video Editor
++  Copyright (C) 2022 Olive Team
++
++  This program is free software: you can redistribute it and/or modify
++  it under the terms of the GNU General Public License as published by
++  the Free Software Foundation, either version 3 of the License, or
++  (at your option) any later version.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++***/
++
++#include "cliexport.h"
++
++#include <cstdio>
++#include <QDebug>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QFutureWatcher>
++#include <QtConcurrent/QtConcurrent>
++
++#include "config/config.h"
++#include "core.h"
++#include "node/color/colormanager/colormanager.h"
++#include "node/project/footage/footage.h"
++#include "task/project/load/load.h"
++
++namespace olive {
++
++namespace {
++
++struct NamedCodec
++{
++  const char *name;
++  ExportCodec::Codec codec;
++};
++
++const NamedCodec kVideoCodecs[] = {
++  {"h264", ExportCodec::kCodecH264},
++  {"h265", ExportCodec::kCodecH265},
++  {"prores", ExportCodec::kCodecProRes},
++  {"cineform", ExportCodec::kCodecCineform},
++  {"dnxhd", ExportCodec::kCodecDNxHD},
++  {"vp9", ExportCodec::kCodecVP9},
++  {"av1", ExportCodec::kCodecAV1}
++};
++
++bool HasSubtitles(Sequence *sequence)
++{
++  for (Track *t : sequence->track_list(Track::kSubtitle)->GetTracks()) {
++    if (!t->IsMuted() && !t->Blocks().empty()) {
++      return true;
++    }
++  }
++
++  return false;
++}
++
++}
++
++CLIExport::CLIExport(const QString &project, const CLIExportOptions &options, QObject *parent) :
++  QObject(parent),
++  project_filename_(project),
++  options_(options),
++  last_percent_(-1)
++{
++}
++
++CLIExport::~CLIExport()
++{
++  // The task holds a copy of the project that is connected to the original
++  task_.reset();
++  project_.reset();
++}
++
++bool CLIExport::Start()
++{
++  if (options_.output.isEmpty()) {
++    qCritical().noquote() << tr("You must specify an output file with --output");
++    return false;
++  }
++
++  // Encoders and tasks report relative paths poorly, so resolve it once here
++  options_.output = QFileInfo(options_.output).absoluteFilePath();
++
++  if (QFileInfo::exists(options_.output) && !options_.overwrite) {
++    qCritical().noquote() << tr("\"%1\" already exists. Use --overwrite to replace it.").arg(options_.output);
++    return false;
++  }
++
++  if (!QFileInfo(options_.output).dir().exists()) {
++    qCritical().noquote() << tr("The folder of \"%1\" doesn't exist").arg(options_.output);
++    return false;
++  }
++
++  if (!LoadProject()) {
++    return false;
++  }
++
++  Sequence *sequence = FindSequence();
++  if (!sequence) {
++    return false;
++  }
++
++  if (sequence->GetLength() <= rational(0)) {
++    qCritical().noquote() << tr("Sequence \"%1\" is empty").arg(sequence->GetLabel());
++    return false;
++  }
++
++  EncodingParams params;
++  if (!GenerateParams(sequence, &params)) {
++    return false;
++  }
++
++  task_.reset(new ExportTask(sequence, project_->color_manager(), params));
++  connect(task_.get(), &Task::ProgressChanged, this, &CLIExport::ProgressChanged);
++
++  auto watcher = new QFutureWatcher<bool>(this);
++  connect(watcher, &QFutureWatcher<bool>::finished, this, &CLIExport::TaskFinished);
++
++  // Same way TaskDialog does it. This can't run in this thread because audio conforming relies on
++  // tasks being started by this thread's event loop.
++  watcher->setFuture(
++#if QT_VERSION_MAJOR >= 6
++        QtConcurrent::run(&Task::Start, static_cast<Task*>(task_.get()))
++#else
++        QtConcurrent::run(static_cast<Task*>(task_.get()), &Task::Start)
++#endif
++        );
++
++  return true;
++}
++
++bool CLIExport::LoadProject()
++{
++  if (project_filename_.isEmpty()) {
++    qCritical().noquote() << tr("You must specify a project file to export");
++    return false;
++  }
++
++  if (!QFileInfo::exists(project_filename_)) {
++    qCritical().noquote() << tr("Project \"%1\" doesn't exist").arg(project_filename_);
++    return false;
++  }
++
++  ProjectLoadTask load(QFileInfo(project_filename_).absoluteFilePath());
++  if (!load.Start()) {
++    qCritical().noquote() << tr("Failed to load project: %1").arg(load.GetError());
++    return false;
++  }
++
++  project_.reset(load.GetLoadedProject());
++
++  const QVector<Footage*> missing = Core::ResolveFootageInLoadedProject(project_.get(), project_->GetSavedURL());
++  if (!missing.isEmpty()) {
++    for (Footage *f : missing) {
++      qCritical().noquote() << tr("Missing footage: %1").arg(f->filename());
++    }
++    return false;
++  }
++
++  return true;
++}
++
++Sequence *CLIExport::FindSequence() const
++{
++  const QVector<Sequence*> sequences = project_->root()->ListChildrenOfType<Sequence>();
++
++  if (sequences.isEmpty()) {
++    qCritical().noquote() << tr("Project contains no sequences, nothing to export");
++    return nullptr;
++  }
++
++  if (options_.sequence.isEmpty()) {
++    if (sequences.size() == 1) {
++      return sequences.first();
++    }
++
++    qCritical().noquote() << tr("This project has multiple sequences, choose one with --sequence:");
++  } else {
++    for (Sequence *s : sequences) {
++      if (s->GetLabel() == options_.sequence) {
++        return s;
++      }
++    }
++
++    qCritical().noquote() << tr("There is no sequence named \"%1\". Available sequences:").arg(options_.sequence);
++  }
++
++  for (Sequence *s : sequences) {
++    qCritical().noquote() << QStringLiteral("  %1").arg(s->GetLabel());
++  }
++
++  return nullptr;
++}
++
++bool CLIExport::GenerateParams(Sequence *sequence, EncodingParams *params) const
++{
++  if (options_.preset.isEmpty()) {
++    if (!SetFormatDefaults(sequence, params)) {
++      return false;
++    }
++  } else {
++    QString filename = options_.preset;
++    if (!QFileInfo::exists(filename)) {
++      filename = EncodingParams::GetPresetPath().filePath(options_.preset);
++    }
++
++    QFile file(filename);
++    if (!file.open(QFile::ReadOnly) || !params->Load(&file) || !params->IsValid()) {
++      qCritical().noquote() << tr("Failed to load export preset \"%1\"").arg(options_.preset);
++      return false;
++    }
++  }
++
++  params->SetFilename(options_.output);
++  params->SetExportLength(sequence->GetLength());
++
++  if (!options_.crf.isEmpty()) {
++    bool ok;
++    int crf = options_.crf.toInt(&ok);
++    if (!ok || crf < 0 || crf > 63) {
++      qCritical().noquote() << tr("Invalid CRF value \"%1\"").arg(options_.crf);
++      return false;
++    }
++
++    params->set_video_option(params->video_codec() == ExportCodec::kCodecAV1 ? QStringLiteral("qp") : QStringLiteral("crf"),
++                             QString::number(crf));
++  }
++
++  return SetSize(params) && SetRange(sequence, params);
++}
++
++bool CLIExport::SetFormatDefaults(Sequence *sequence, EncodingParams *params) const
++{
++  // Determine format from file extension
++  const QString extension = QFileInfo(options_.output).suffix();
++  int format_index = 0;
++  while (format_index < ExportFormat::kFormatCount
++         && ExportFormat::GetExtension(static_cast<ExportFormat::Format>(format_index)).compare(extension, Qt::CaseInsensitive)) {
++    format_index++;
++  }
++
++  if (extension.isEmpty() || format_index == ExportFormat::kFormatCount) {
++    qCritical().noquote() << tr("Unknown output format \"%1\"").arg(extension);
++    return false;
++  }
++
++  const ExportFormat::Format format = static_cast<ExportFormat::Format>(format_index);
++  params->set_format(format);
++
++  // Video
++  const QList<ExportCodec::Codec> vcodecs = ExportFormat::GetVideoCodecs(format);
++  if (!vcodecs.isEmpty()) {
++    // AV1 is the first choice for WebM, but it's not available in all builds of FFmpeg
++    ExportCodec::Codec codec = vcodecs.contains(ExportCodec::kCodecVP9) && !vcodecs.contains(ExportCodec::kCodecH264)
++        ? ExportCodec::kCodecVP9 : vcodecs.first();
++
++    if (!options_.video_codec.isEmpty()) {
++      bool found = false;
++      for (const NamedCodec &c : kVideoCodecs) {
++        if (!options_.video_codec.compare(QLatin1String(c.name), Qt::CaseInsensitive) && vcodecs.contains(c.codec)) {
++          codec = c.codec;
++          found = true;
++          break;
++        }
++      }
++
++      if (!found) {
++        qCritical().noquote() << tr("Codec \"%1\" is not available for %2").arg(options_.video_codec, ExportFormat::GetName(format));
++        return false;
++      }
++    }
++
++    if (ExportCodec::IsCodecAStillImage(codec)) {
++      if (!Encoder::FilenameContainsDigitPlaceholder(options_.output)) {
++        qCritical().noquote() << tr("Image sequences need a placeholder for the frame number, e.g. \"frame_[####].%1\"").arg(extension);
++        return false;
++      }
++      params->set_video_is_image_sequence(true);
++    }
++
++    const VideoParams vp = sequence->GetVideoParams();
++    VideoParams video(vp.width(), vp.height(), vp.frame_rate_as_time_base(),
++                      static_cast<PixelFormat::Format>(OLIVE_CONFIG("OnlinePixelFormat").toInt()),
++                      VideoParams::kInternalChannelCount, vp.pixel_aspect_ratio(), vp.interlacing(), 1);
++    video.set_color_range(VideoParams::kColorRangeDefault);
++    params->EnableVideo(video, codec);
++    params->set_color_transform(project_->color_manager()->GetDefaultInputColorSpace());
++
++    const QStringList pix_fmts = ExportFormat::GetPixelFormatsForCodec(format, codec);
++    if (!pix_fmts.isEmpty()) {
++      params->set_video_pix_fmt(pix_fmts.first());
++    }
++
++    // Same defaults as the export dialog
++    switch (codec) {
++    case ExportCodec::kCodecH264:
++      params->set_video_option(QStringLiteral("crf"), QStringLiteral("18"));
++      break;
++    case ExportCodec::kCodecH265:
++      params->set_video_option(QStringLiteral("crf"), QStringLiteral("23"));
++      break;
++    case ExportCodec::kCodecAV1:
++      params->set_video_option(QStringLiteral("qp"), QStringLiteral("30"));
++      break;
++    case ExportCodec::kCodecVP9:
++      // Without a bit rate, FFmpeg would use 200 kbps
++      params->set_video_option(QStringLiteral("crf"), QStringLiteral("31"));
++      params->set_video_bit_rate(16000000);
++      break;
++    default:
++      break;
++    }
++  }
++
++  // Audio
++  const QList<ExportCodec::Codec> acodecs = ExportFormat::GetAudioCodecs(format);
++  if (!acodecs.isEmpty()) {
++    const std::vector<SampleFormat> sample_fmts = ExportFormat::GetSampleFormatsForCodec(format, acodecs.first());
++    if (sample_fmts.empty()) {
++      qCritical().noquote() << tr("%1 is not supported by this build of FFmpeg").arg(ExportCodec::GetCodecName(acodecs.first()));
++      return false;
++    }
++
++    const AudioParams ap = sequence->GetAudioParams();
++    params->EnableAudio(AudioParams(ap.sample_rate(), ap.channel_layout(), sample_fmts.front()), acodecs.first());
++    params->set_audio_bit_rate(320000);
++  }
++
++  // Subtitles, embedded if possible or else next to the output
++  if (HasSubtitles(sequence)) {
++    if (ExportFormat::GetSubtitleCodecs(format).isEmpty()) {
++      const QFileInfo info(options_.output);
++      const QString sidecar = info.dir().filePath(info.completeBaseName().append(QStringLiteral(".srt")));
++      if (QFileInfo::exists(sidecar) && !options_.overwrite) {
++        qCritical().noquote() << tr("\"%1\" already exists. Use --overwrite to replace it.").arg(sidecar);
++        return false;
++      }
++      params->EnableSidecarSubtitles(ExportFormat::kFormatSRT, ExportCodec::kCodecSRT);
++    } else {
++      params->EnableSubtitles(ExportCodec::kCodecSRT);
++    }
++  }
++
++  if (!params->IsValid()) {
++    qCritical().noquote() << tr("There is nothing to export to this format");
++    return false;
++  }
++
++  return true;
++}
++
++bool CLIExport::SetSize(EncodingParams *params) const
++{
++  if (options_.size.isEmpty() || !params->video_enabled()) {
++    return true;
++  }
++
++  const QStringList size = options_.size.toLower().split('x');
++  bool width_ok = false, height_ok = false;
++  int width = 0, height = 0;
++  if (size.size() == 2) {
++    width = size.at(0).toInt(&width_ok);
++    height = size.at(1).toInt(&height_ok);
++  }
++
++  // Most codecs subsample chroma, so they require even dimensions
++  if (!width_ok || !height_ok || width < 2 || height < 2 || width % 2 || height % 2) {
++    qCritical().noquote() << tr("Invalid size \"%1\", it must be two even numbers like 1280x720").arg(options_.size);
++    return false;
++  }
++
++  VideoParams video = params->video_params();
++  video.set_width(width);
++  video.set_height(height);
++  params->EnableVideo(video, params->video_codec());
++  params->set_video_scaling_method(EncodingParams::kFit);
++
++  return true;
++}
++
++bool CLIExport::SetRange(Sequence *sequence, EncodingParams *params) const
++{
++  const rational length = sequence->GetLength();
++  rational in = 0, out = length;
++
++  if (options_.use_workarea) {
++    if (!sequence->GetWorkArea()->enabled()) {
++      qCritical().noquote() << tr("This sequence has no in/out points");
++      return false;
++    }
++
++    in = sequence->GetWorkArea()->range().in();
++    out = sequence->GetWorkArea()->range().out();
++  }
++
++  const rational timebase = sequence->GetVideoParams().frame_rate_as_time_base();
++  auto parse = [&timebase](const QString &s, rational *r) {
++    if (s.isEmpty()) {
++      return true;
++    }
++
++    bool ok;
++    double d = s.toDouble(&ok);
++    if (!ok || !(d >= 0)) {
++      qCritical().noquote() << tr("Invalid time \"%1\", it must be a number of seconds").arg(s);
++      return false;
++    }
++
++    *r = Timecode::snap_time_to_timebase(rational::fromDouble(d), timebase);
++    return true;
++  };
++
++  if (!parse(options_.range_in, &in) || !parse(options_.range_out, &out)) {
++    return false;
++  }
++
++  if (out > length) {
++    out = length;
++  }
++
++  if (in >= out) {
++    qCritical().noquote() << tr("The range to export is empty");
++    return false;
++  }
++
++  // Always set, because a preset may contain the range of another project
++  params->set_custom_range(TimeRange(in, out));
++
++  return true;
++}
++
++void CLIExport::ProgressChanged(double d)
++{
++  const int percent = qBound(0, int(d * 100.0), 100);
++
++  if (percent != last_percent_) {
++    last_percent_ = percent;
++
++    // One line per step so that other programs can easily follow it
++    printf("progress %d%%\n", percent);
++    fflush(stdout);
++  }
++}
++
++void CLIExport::TaskFinished()
++{
++  auto watcher = static_cast<QFutureWatcher<bool>*>(sender());
++  const bool success = watcher->result();
++  watcher->deleteLater();
++
++  if (success) {
++    printf("%s\n", tr("Exported \"%1\"").arg(options_.output).toUtf8().constData());
++    fflush(stdout);
++  } else {
++    qCritical().noquote() << tr("Export failed: %1").arg(task_->GetError());
++  }
++
++  emit Finished(success);
++}
++
++}
+diff --git a/app/cli/cliexport/cliexport.h b/app/cli/cliexport/cliexport.h
+new file mode 100644
+index 0000000..1d37f9c
+--- /dev/null
++++ b/app/cli/cliexport/cliexport.h
+@@ -0,0 +1,111 @@
++/***
++
++  Olive - Non-Linear Video Editor
++  Copyright (C) 2022 Olive Team
++
++  This program is free software: you can redistribute it and/or modify
++  it under the terms of the GNU General Public License as published by
++  the Free Software Foundation, either version 3 of the License, or
++  (at your option) any later version.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program.  If not, see <http://www.gnu.org/licenses/>.
++
++***/
++
++#ifndef CLIEXPORT_H
++#define CLIEXPORT_H
++
++#include <memory>
++#include <QObject>
++
++#include "codec/encoder.h"
++#include "node/project.h"
++#include "node/project/sequence/sequence.h"
++#include "task/export/export.h"
++
++namespace olive {
++
++/**
++ * @brief Options for exporting from the command line. Empty/negative values mean "use the default".
++ */
++struct CLIExportOptions
++{
++  /// File to write, its extension determines the format unless a preset is set
++  QString output;
++
++  /// Name of the sequence to export, only necessary if the project has more than one
++  QString sequence;
++
++  /// Export preset saved from the export dialog, either its name or a path to the file
++  QString preset;
++
++  QString video_codec;
++  QString size;
++  QString crf;
++  QString range_in;
++  QString range_out;
++
++  bool use_workarea = false;
++  bool overwrite = false;
++};
++
++/**
++ * @brief Loads a project and exports one of its sequences without showing any window
++ *
++ * The render runs in another thread, so an event loop must be running in the thread of this object.
++ */
++class CLIExport : public QObject
++{
++  Q_OBJECT
++public:
++  CLIExport(const QString &project, const CLIExportOptions &options, QObject *parent = nullptr);
++
++  virtual ~CLIExport() override;
++
++  /**
++   * @brief Start exporting. If this returns false, an error has been printed and Finished is never emitted.
++   */
++  bool Start();
++
++signals:
++  void Finished(bool success);
++
++private:
++  bool LoadProject();
++
++  Sequence *FindSequence() const;
++
++  bool GenerateParams(Sequence *sequence, EncodingParams *params) const;
++
++  bool SetFormatDefaults(Sequence *sequence, EncodingParams *params) const;
++
++  bool SetSize(EncodingParams *params) const;
++
++  bool SetRange(Sequence *sequence, EncodingParams *params) const;
++
++  QString project_filename_;
++
++  CLIExportOptions options_;
++
++  std::unique_ptr<Project> project_;
++
++  std::unique_ptr<ExportTask> task_;
++
++  int last_percent_;
++
++private slots:
++  void ProgressChanged(double d);
++
++  void TaskFinished();
++
++};
++
++}
++
++#endif // CLIEXPORT_H
+diff --git a/app/core.cpp b/app/core.cpp
+index f8d9ef7..d189add 100644
+--- a/app/core.cpp
++++ b/app/core.cpp
+@@ -35,7 +35,7 @@
+ #endif
+ 
+ #include "audio/audiomanager.h"
+-#include "cli/clitask/clitaskdialog.h"
++#include "cli/cliexport/cliexport.h"
+ #include "codec/conformmanager.h"
+ #include "common/filefunctions.h"
+ #include "common/xmlutils.h"
+@@ -172,7 +172,8 @@ void Core::Start()
+     QMetaObject::invokeMethod(this, "OpenStartupProject", Qt::QueuedConnection);
+     break;
+   case CoreParams::kHeadlessExport:
+-    qInfo() << "Headless export is not fully implemented yet";
++    // Queued because it needs the event loop, which hasn't started yet
++    QMetaObject::invokeMethod(this, "StartHeadlessExport", Qt::QueuedConnection);
+     break;
+   case CoreParams::kHeadlessPreCache:
+     qInfo() << "Headless pre-cache is not fully implemented yet";
+@@ -194,12 +195,15 @@ void Core::Start()
+ 
+ void Core::Stop()
+ {
+-  // Assume all projects have closed gracefully and no auto-recovery is necessary
+-  autorecovered_projects_.clear();
+-  SaveUnrecoveredList();
++  // When running headless, leave the files of the GUI (which may be running too) alone
++  if (core_params_.run_mode() == CoreParams::kRunNormal) {
++    // Assume all projects have closed gracefully and no auto-recovery is necessary
++    autorecovered_projects_.clear();
++    SaveUnrecoveredList();
+ 
+-  // Save Config
+-  Config::Save();
++    // Save Config
++    Config::Save();
++  }
+ 
+   ProjectSerializer::Destroy();
+ 
+@@ -600,90 +604,23 @@ void Core::ProjectWasModified(bool e)
+   main_window_->setWindowModified(e);
+ }
+ 
+-bool Core::StartHeadlessExport()
++void Core::StartHeadlessExport()
+ {
+-  const QString& startup_project = core_params_.startup_project();
+-
+-  if (startup_project.isEmpty()) {
+-    qCritical().noquote() << tr("You must specify a project file to export");
+-    return false;
+-  }
+-
+-  if (!QFileInfo::exists(startup_project)) {
+-    qCritical().noquote() << tr("Specified project does not exist");
+-    return false;
+-  }
+-
+-  // Start a load task and try running it
+-  ProjectLoadTask plm(startup_project);
+-  CLITaskDialog task_dialog(&plm);
+-
+-  /*
+-  if (task_dialog.Run()) {
+-    std::unique_ptr<Project> p = std::unique_ptr<Project>(plm.GetLoadedProject());
+-    QVector<Item*> items = p->get_items_of_type(Item::kSequence);
+-
+-    // Check if this project contains sequences
+-    if (items.isEmpty()) {
+-      qCritical().noquote() << tr("Project contains no sequences, nothing to export");
+-      return false;
+-    }
+-
+-    Sequence* sequence = nullptr;
+-
+-    // Check if this project contains multiple sequences
+-    if (items.size() > 1) {
+-      qInfo().noquote() << tr("This project has multiple sequences. Which do you wish to export?");
+-      for (int i=0;i<items.size();i++) {
+-        std::cout << "[" << i << "] " << items.at(i)->GetLabel().toStdString();
+-      }
+-
+-      QTextStream stream(stdin);
+-      QString sequence_read;
+-      int sequence_index = -1;
+-      QString quit_code = QStringLiteral("q");
+-      std::string prompt = tr("Enter number (or %1 to cancel): ").arg(quit_code).toStdString();
+-      forever {
+-        std::cout << prompt;
+-
+-        stream.readLineInto(&sequence_read);
+-
+-        if (!QString::compare(sequence_read, quit_code, Qt::CaseInsensitive)) {
+-          return false;
+-        }
++  // Normally created with the GUI, but the renderer's caches rely on it
++  DiskManager::CreateInstance();
+ 
+-        bool ok;
+-        sequence_index = sequence_read.toInt(&ok);
++  auto cli_export = new CLIExport(core_params_.startup_project(), core_params_.export_options(), this);
+ 
+-        if (ok && sequence_index >= 0 && sequence_index < items.size()) {
+-          break;
+-        } else {
+-          qCritical().noquote() << tr("Invalid sequence number");
+-        }
+-      }
++  connect(cli_export, &CLIExport::Finished, this, [cli_export](bool success){
++    // Free the project while everything it depends on still exists
++    delete cli_export;
++    QCoreApplication::exit(success ? 0 : 1);
++  }, Qt::QueuedConnection);
+ 
+-      sequence = static_cast<Sequence*>(items.at(sequence_index));
+-    } else {
+-      sequence = static_cast<Sequence*>(items.first());
+-    }
+-
+-    ExportParams params;
+-    ExportTask export_task(sequence->viewer_output(), p->color_manager(), params);
+-    CLITaskDialog export_dialog(&export_task);
+-    if (export_dialog.Run()) {
+-      qInfo().noquote() << tr("Export succeeded");
+-      return true;
+-    } else {
+-      qInfo().noquote() << tr("Export failed: %1").arg(export_task.GetError());
+-      return false;
+-    }
+-  } else {
+-    qCritical().noquote() << tr("Project failed to load: %1").arg(plm.GetError());
+-    return false;
++  if (!cli_export->Start()) {
++    delete cli_export;
++    QCoreApplication::exit(1);
+   }
+-  */
+-
+-  return false;
+ }
+ 
+ void Core::OpenStartupProject()
+@@ -1558,7 +1495,7 @@ QString StripWindowsDriveLetter(QString s)
+   return s;
+ }
+ 
+-bool Core::ValidateFootageInLoadedProject(Project* project, const QString& project_saved_url)
++QVector<Footage*> Core::ResolveFootageInLoadedProject(Project* project, const QString& project_saved_url)
+ {
+   QVector<Footage*> footage_we_couldnt_validate;
+ 
+@@ -1596,6 +1533,13 @@ bool Core::ValidateFootageInLoadedProject(Project* project, const QString& proje
+     }
+   }
+ 
++  return footage_we_couldnt_validate;
++}
++
++bool Core::ValidateFootageInLoadedProject(Project* project, const QString& project_saved_url)
++{
++  QVector<Footage*> footage_we_couldnt_validate = ResolveFootageInLoadedProject(project, project_saved_url);
++
+   if (!footage_we_couldnt_validate.isEmpty()) {
+     FootageRelinkDialog frd(footage_we_couldnt_validate, main_window_);
+     if (frd.exec() == QDialog::Rejected) {
+diff --git a/app/core.h b/app/core.h
+index 10018e7..34cad80 100644
+--- a/app/core.h
++++ b/app/core.h
+@@ -27,6 +27,7 @@
+ #include <QTimer>
+ #include <QTranslator>
+ 
++#include "cli/cliexport/cliexport.h"
+ #include "node/project/footage/footage.h"
+ #include "node/project.h"
+ #include "node/project/sequence/sequence.h"
+@@ -103,6 +104,16 @@ public:
+       startup_language_ = s;
+     }
+ 
++    const CLIExportOptions& export_options() const
++    {
++      return export_options_;
++    }
++
++    void set_export_options(const CLIExportOptions& o)
++    {
++      export_options_ = o;
++    }
++
+     bool crash_on_startup() const
+     {
+       return crash_;
+@@ -120,6 +131,8 @@ public:
+ 
+     QString startup_language_;
+ 
++    CLIExportOptions export_options_;
++
+     bool run_fullscreen_;
+ 
+     bool crash_;
+@@ -274,6 +287,13 @@ public:
+    */
+   void CacheActiveSequence(bool in_out_only);
+ 
++  /**
++   * @brief Marks footage as valid, looking for files that moved together with the project
++   *
++   * Returns footage whose file couldn't be found.
++   */
++  static QVector<Footage*> ResolveFootageInLoadedProject(Project* project, const QString &project_saved_url);
++
+   /**
+    * @brief Check each footage object for whether it still exists or has changed
+    */
+@@ -601,7 +621,7 @@ private slots:
+ 
+   void ProjectWasModified(bool e);
+ 
+-  bool StartHeadlessExport();
++  void StartHeadlessExport();
+ 
+   void OpenStartupProject();
+ 
+diff --git a/app/main.cpp b/app/main.cpp
+index a04bf77..433f474 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -164,7 +164,63 @@ int main(int argc, char *argv[])
+ 
+   auto export_option =
+       parser.AddOption({QStringLiteral("x"), QStringLiteral("-export")},
+-                       QCoreApplication::translate("main", "Export only (No GUI)"));
++                       QCoreApplication::translate("main", "Export the project to a file (No GUI)"));
++
++  auto export_output_option =
++      parser.AddOption({QStringLiteral("o"), QStringLiteral("-output")},
++                       QCoreApplication::translate("main", "File to export to, its extension determines the format"),
++                       true,
++                       QCoreApplication::translate("main", "file"));
++
++  auto export_overwrite_option =
++      parser.AddOption({QStringLiteral("y"), QStringLiteral("-overwrite")},
++                       QCoreApplication::translate("main", "Overwrite the exported file if it exists"));
++
++  auto export_sequence_option =
++      parser.AddOption({QStringLiteral("-sequence")},
++                       QCoreApplication::translate("main", "Sequence to export if the project has more than one"),
++                       true,
++                       QCoreApplication::translate("main", "name"));
++
++  auto export_preset_option =
++      parser.AddOption({QStringLiteral("-preset")},
++                       QCoreApplication::translate("main", "Export with a preset saved from the export dialog"),
++                       true,
++                       QCoreApplication::translate("main", "name or file"));
++
++  auto export_vcodec_option =
++      parser.AddOption({QStringLiteral("-vcodec")},
++                       QCoreApplication::translate("main", "Video codec: h264, h265, prores, cineform, dnxhd, vp9, av1"),
++                       true,
++                       QCoreApplication::translate("main", "codec"));
++
++  auto export_crf_option =
++      parser.AddOption({QStringLiteral("-crf")},
++                       QCoreApplication::translate("main", "Video quality, lower is better"),
++                       true,
++                       QCoreApplication::translate("main", "number"));
++
++  auto export_size_option =
++      parser.AddOption({QStringLiteral("-size")},
++                       QCoreApplication::translate("main", "Video size if different from the sequence"),
++                       true,
++                       QCoreApplication::translate("main", "width x height"));
++
++  auto export_in_option =
++      parser.AddOption({QStringLiteral("-range-in")},
++                       QCoreApplication::translate("main", "Start of the part to export"),
++                       true,
++                       QCoreApplication::translate("main", "seconds"));
++
++  auto export_out_option =
++      parser.AddOption({QStringLiteral("-range-out")},
++                       QCoreApplication::translate("main", "End of the part to export"),
++                       true,
++                       QCoreApplication::translate("main", "seconds"));
++
++  auto export_workarea_option =
++      parser.AddOption({QStringLiteral("-workarea")},
++                       QCoreApplication::translate("main", "Export only between the in and out points of the sequence"));
+ 
+   auto ts_option =
+       parser.AddOption({QStringLiteral("-ts")},
+@@ -228,6 +284,19 @@ int main(int argc, char *argv[])
+ 
+   if (export_option->IsSet()) {
+     startup_params.set_run_mode(olive::Core::CoreParams::kHeadlessExport);
++
++    olive::CLIExportOptions export_options;
++    export_options.output = export_output_option->GetSetting();
++    export_options.overwrite = export_overwrite_option->IsSet();
++    export_options.sequence = export_sequence_option->GetSetting();
++    export_options.preset = export_preset_option->GetSetting();
++    export_options.video_codec = export_vcodec_option->GetSetting();
++    export_options.crf = export_crf_option->GetSetting();
++    export_options.size = export_size_option->GetSetting();
++    export_options.range_in = export_in_option->GetSetting();
++    export_options.range_out = export_out_option->GetSetting();
++    export_options.use_workarea = export_workarea_option->IsSet();
++    startup_params.set_export_options(export_options);
+   }
+ 
+   if (ts_option->IsSet()) {
+@@ -279,11 +348,11 @@ int main(int argc, char *argv[])
+     }
+ #endif // _WIN32
+ 
+-    a.reset(new QApplication(argc, argv));
+-  } else {
+-    a.reset(new QCoreApplication(argc, argv));
+   }
+ 
++  // Rendering needs OpenGL and fonts, so even without a GUI a QCoreApplication isn't enough
++  a.reset(new QApplication(argc, argv));
++
+ #ifdef _WIN32
+   // On Windows, users seem to frequently run into a crash caused by their graphics driver not
+   // supporting framebuffers, which we require. I personally have only been able to recreate this
