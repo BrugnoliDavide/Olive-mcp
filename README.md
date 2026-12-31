@@ -172,3 +172,7 @@ Il server riconosce da solo una versione di Olive con questa funzione (variabile
 ```powershell
 uv run pytest
 ```
+
+## Licenza
+
+[GPL-3.0](LICENSE). La patch in `olive-patch` deriva dal codice di Olive, distribuito anch'esso con la GPL-3.0.
